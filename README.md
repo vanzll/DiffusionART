@@ -27,13 +27,13 @@
 </p>
 
 ## News
-- 📰 **[2026.11.13]** Diffusion-ART is now supported by [RLinf](https://github.com/RLinf/RLinf) and [Flow-Factory](https://github.com/X-GenGroup/Flow-Factory)!
+- 📰 **[2026.11.13]** Diffusion-ART is now integrated by [RLinf](https://github.com/RLinf/RLinf) and [Flow-Factory](https://github.com/X-GenGroup/Flow-Factory)!
 
 - 📰 **[2026.10.30]** Diffusion-ART is reported by [机器之心](https://mp.weixin.qq.com/s/i7VJo2lvycS6jppsJMcWjQ).
 
-- ⚡ **[2026.10.25]** **[Diffusion-ART-Flash](#diffusionart-flash) is supported.** Training only high-noise timesteps achieves comparable performance to all-timesteps training with substantially less training time cost.
-
-- 🎉 **[2026.10.22]** [MiniMax-H3](#minimax-h3) is now supported for **text-to-audio/video (omni)** training, with [DiffusionART post-training recipes](#training-recipes-by-gpu-count).
+- 🎉 **[2026.10.22]** [MiniMax-H3](#minimax-h3) is now supported for **text-to-audio/video (omni)** training, with [DiffusionART-Flash post-training recipes](#training-recipes-by-gpu-count).
+  
+- ⚡ **[2026.10.22]** **[Diffusion-ART-Flash](#diffusionart-flash) is supported and recommended for video RL.** Training only extremely high-noise timesteps achieves comparable performance to all-timesteps training with substantially less training time cost.
 
 - 🥇 **[2026.10.12]** DiffusionART ranked **#1 on [Hugging Face Daily Papers](#paper)**!
 
