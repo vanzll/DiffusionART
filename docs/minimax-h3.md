@@ -326,7 +326,6 @@ scientific decision.
 ```bash
 export H3_NPROC=8
 .venv-h3/bin/python -m visual_rl.train --config configs/examples/minimax_h3_art_lora.yaml --nproc-per-node "$H3_NPROC"
-.venv-h3/bin/python -m visual_rl.train --config configs/examples/minimax_h3_art_full.yaml --nproc-per-node "$H3_NPROC"
 .venv-h3/bin/python -m visual_rl.train --config configs/examples/minimax_h3_nft_lora.yaml --nproc-per-node "$H3_NPROC"
 .venv-h3/bin/python -m visual_rl.train --config configs/examples/minimax_h3_nft_full.yaml --nproc-per-node "$H3_NPROC"
 .venv-h3/bin/python -m visual_rl.train --config configs/examples/minimax_h3_fast_lora.yaml --nproc-per-node "$H3_NPROC"
@@ -335,33 +334,13 @@ export H3_NPROC=8
 
 ### ART full deployment profiles
 
-Two additional profiles inherit the same ART full scientific recipe. They keep
-P32/K8 (256 trajectories per rollout), complete-prompt covariance, two disjoint
-updates of 128 trajectories, and 48 nonfinal training positions per trajectory.
-Only the name, output directory, physical microbatches and deployment notes
-differ. A microbatch is an execution chunk, not an additional optimizer update.
+The 32-GPU integration profile uses four 8-GPU nodes with full-world FSDP and
+rollout/update microbatches of 8/8. It keeps 32 prompts × 8 trajectories per rollout,
+complete-prompt covariance, two disjoint updates of 128 trajectories, and 48 nonfinal
+training positions per trajectory. Measure peak memory at the intended resolution
+when tuning microbatches. The earlier 256p acceptance used a smaller canvas.
 
-| Profile | Launch topology | Rollout microbatch | Update microbatch |
-| --- | --- | --- | --- |
-| `minimax_h3_art_full_8gpu.yaml` | 1 node x 8 FSDP ranks | 4 | 2 |
-| `minimax_h3_art_full_32gpu.yaml` | 4 nodes x 8 FSDP ranks | 8 | 8 |
-
-These retain the established deployment microbatches. Changing the inference
-canvas or grid does not automatically reset them. Previous 256p acceptance does
-not establish 768p activation memory: tune rollout and update microbatches only
-from actual memory measurements or OOM evidence, retaining P32/K8/U2. The recipe
-does not silently reduce physical batches to one.
-YAML does not reserve or count GPUs: the launcher determines the world size.
-Both profiles use full-world FSDP (`shard_degree=world_size`, `replicate_degree=1`), with no TP/SP;
-32 ranks therefore communicate parameter shards across nodes. Extra FSDP ranks
-reduce model-state memory, not the activation memory of one physical batch.
-
-For one authorized eight-GPU node:
-
-```bash
-.venv-h3/bin/python -m visual_rl.train \
-  --config configs/examples/minimax_h3_art_full_8gpu.yaml --nproc-per-node 8
-```
+For single-node post-training, use the [8-GPU LoRA recipe](../configs/examples/minimax_h3_art_posttrain_lora_8gpu.yaml).
 
 For four authorized eight-GPU nodes, use the allocation's persistent node
 executor. Run the following once on **each** node, with its own

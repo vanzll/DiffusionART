@@ -31,7 +31,6 @@ from visual_rl.training.update import accumulated_step
     ("flux_art_flash", "flux_pickscore"),
     ("hunyuan_art_flash", "hunyuan_art"),
     ("wan_art_flash", "wan_art"),
-    ("minimax_h3_art_flash_full_8gpu", "minimax_h3_art_full_8gpu"),
     ("minimax_h3_art_flash_full_32gpu", "minimax_h3_art_full_32gpu"),
 ])
 def test_flash_recipes_change_only_selection_and_output_identity(recipe, parent):

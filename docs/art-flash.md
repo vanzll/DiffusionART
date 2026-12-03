@@ -37,7 +37,6 @@ remain unchanged. This is training replay selection, not shortened generation.
 | SD3 | [sd3_art_flash.yaml](../configs/examples/sd3_art_flash.yaml) |
 | FLUX | [flux_art_flash.yaml](../configs/examples/flux_art_flash.yaml) |
 | HunyuanVideo | [hunyuan_art_flash.yaml](../configs/examples/hunyuan_art_flash.yaml) |
-| MiniMax-H3, 8 GPUs | [minimax_h3_art_flash_full_8gpu.yaml](../configs/examples/minimax_h3_art_flash_full_8gpu.yaml) |
 | MiniMax-H3, 32 GPUs | [minimax_h3_art_flash_full_32gpu.yaml](../configs/examples/minimax_h3_art_flash_full_32gpu.yaml) |
 
 Set the model/data/asset environment bindings required by the parent recipe,

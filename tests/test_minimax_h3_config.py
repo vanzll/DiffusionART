@@ -76,16 +76,14 @@ def test_geometry_uses_pinned_h3_vae_not_wan_rule(bindings):
         get_backend(recipe(overrides={'sampling':{'frames':121}}))
 
 
-@pytest.mark.parametrize('world,rollout,update', [(8, 4, 2), (32, 8, 8)])
-def test_art_full_deployment_profiles_preserve_science_and_allow_microbatch_tuning(
-        bindings, world, rollout, update):
+def test_art_full_32gpu_preserves_science_and_allows_microbatch_tuning(bindings):
     root = Path(__file__).resolve().parents[1]
-    path = root / f'configs/examples/minimax_h3_art_full_{world}gpu.yaml'
+    path = root / 'configs/examples/minimax_h3_art_full_32gpu.yaml'
     c = load_config(path)
     assert get_backend(c).name == 'minimax_h3'
-    assert (c.sampling.microbatch, c.training.microbatch) == (rollout, update)
+    assert (c.sampling.microbatch, c.training.microbatch) == (8, 8)
     assert c.runtime.distributed == 'fsdp'
-    assert c.sampling.prompts_per_rollout % world == 0
+    assert c.sampling.prompts_per_rollout == 32
     assert c.sampling.prompts_per_rollout * c.sampling.samples_per_prompt == 256
     assert updates_per_rollout(c) == 2
     actual, expected = c.to_dict(), recipe('art', 'full').to_dict()

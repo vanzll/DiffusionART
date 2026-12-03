@@ -1,6 +1,0 @@
-extends: minimax_h3_art_full_8gpu.yaml
-name: minimax-h3-art-flash-full-8gpu
-training:
-  timestep_selection: high_noise
-runtime:
-  output_dir: outputs/minimax-h3-art-flash-full-8gpu
