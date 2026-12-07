@@ -27,7 +27,7 @@
 </p>
 
 ## News
-- 📰 **[2026.12.07]** [UniRL now supports DiffusionART and DiffusionART-Pairwise](https://github.com/Tencent-Hunyuan/UniRL/blob/main/unirl/algorithms/README.md#diffusionart).
+- 📰 **[2026.12.07]** [UniRL](https://github.com/Tencent-Hunyuan/UniRL/blob/main/unirl/algorithms/README.md#diffusionart) now supports DiffusionART and DiffusionART-Pairwise.
 
 - 📰 **[2026.11.13]** Diffusion-ART is now integrated by [RLinf](https://github.com/RLinf/RLinf) and [Flow-Factory](https://github.com/X-GenGroup/Flow-Factory)!
 
