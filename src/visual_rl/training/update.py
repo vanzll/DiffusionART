@@ -68,6 +68,7 @@ def accumulated_step(
     require_nonzero_grad: bool = False,
     scaler: torch.amp.GradScaler | None = None,
     max_scale_retries: int = 16,
+    fsdp_no_sync: bool = False,
 ) -> dict[str, float]:
     """Backpropagate per-item losses, dividing by the ORIGINAL window weight.
 
@@ -158,7 +159,7 @@ def accumulated_step(
                     _all_ok(preparation_error is None, device, "input preparation", group)
                 except RuntimeError as exc:
                     raise exc from preparation_error
-                sync = model.no_sync() if ddp and not final else nullcontext()
+                sync = model.no_sync() if ((ddp or (fsdp and fsdp_no_sync)) and not final) else nullcontext()
                 with sync:
                     try:
                         losses = loss_fn(batch)

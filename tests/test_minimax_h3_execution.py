@@ -58,3 +58,18 @@ def test_policy_preserves_preconfigured_cuda_workspace(monkeypatch):
         with execution_policy():
             assert torch.are_deterministic_algorithms_enabled()
     assert os.environ["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8"
+
+
+def test_fast_policy_restores_determinism_on_exception():
+    previous = torch.are_deterministic_algorithms_enabled()
+    warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        with pytest.raises(RuntimeError, match="intentional"):
+            with execution_policy(deterministic=False):
+                assert not torch.are_deterministic_algorithms_enabled()
+                raise RuntimeError("intentional")
+        assert torch.are_deterministic_algorithms_enabled()
+        assert torch.is_deterministic_algorithms_warn_only_enabled()
+    finally:
+        torch.use_deterministic_algorithms(previous, warn_only=warn)

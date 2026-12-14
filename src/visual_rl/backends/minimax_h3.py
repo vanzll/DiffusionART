@@ -38,7 +38,17 @@ def validate_config(c):
         raise ConfigError("this H3 ABI is validated only against the pinned model revision")
     mo = c.model.options
     required_model_options = {"finetune", "gradient_checkpointing", "local_files_only", "ffmpeg", "ffprobe", "conditioning_device"}
-    if set(mo) not in (required_model_options, required_model_options | {"context_parallel_size"}):
+    optional_model_options = {
+        "context_parallel_size",
+        "deterministic",
+        "fsdp_forward_prefetch",
+        "checkpoint_blocks",
+        "native_lora_base",
+        "decode_microbatch",
+        "reward_staging_mode",
+        "fsdp_no_sync",
+    }
+    if not required_model_options <= set(mo) or set(mo) - (required_model_options | optional_model_options):
         raise ConfigError("H3 model options require finetune, checkpointing, offline flag, ffmpeg/ffprobe")
     degree = mo.get("context_parallel_size", 1)
     if type(degree) is not int or degree not in (1, 2):
@@ -55,10 +65,25 @@ def validate_config(c):
         raise ConfigError(f"invalid H3 fine-tuning configuration: {exc}") from exc
     if any(type(mo[k]) is not bool for k in ["gradient_checkpointing", "local_files_only"]):
         raise ConfigError("H3 checkpointing/offline options must be boolean")
+    for opt_bool in ("deterministic", "fsdp_forward_prefetch", "native_lora_base", "fsdp_no_sync"):
+        if opt_bool in mo and type(mo[opt_bool]) is not bool:
+            raise ConfigError(f"H3 {opt_bool} option must be boolean")
+    if mo.get("native_lora_base") and (mo["finetune"]["mode"] != "lora" or c.runtime.distributed != "fsdp"):
+        raise ConfigError("H3 native_lora_base requires LoRA with FSDP")
+    if "checkpoint_blocks" in mo and mo["checkpoint_blocks"] is not None:
+        if type(mo["checkpoint_blocks"]) is not int or mo["checkpoint_blocks"] < 0:
+            raise ConfigError("H3 checkpoint_blocks must be a nonnegative integer or null")
+    if "decode_microbatch" in mo:
+        if type(mo["decode_microbatch"]) is not int or mo["decode_microbatch"] < 1:
+            raise ConfigError("H3 decode_microbatch must be a positive integer")
+    if "reward_staging_mode" in mo and mo["reward_staging_mode"] not in ("sample", "model"):
+        raise ConfigError("H3 reward_staging_mode must be 'sample' or 'model'")
     if not mo["local_files_only"]:
         raise ConfigError("prepare H3 assets before workers; training component loading is offline")
-    if mo["conditioning_device"] != "cpu":
-        raise ConfigError("first H3 integration keeps its 66.7GB conditioner on CPU")
+    if mo["conditioning_device"] not in ("cpu", "fsdp_cuda"):
+        raise ConfigError("H3 conditioning_device must be 'cpu' or 'fsdp_cuda'")
+    if mo["conditioning_device"] == "fsdp_cuda" and c.runtime.distributed != "fsdp":
+        raise ConfigError("H3 conditioning_device='fsdp_cuda' requires distributed='fsdp'")
     post = c.algorithm.options.get("post_training")
     from .minimax_h3_posttraining import validate_post_training
     if post is not None:
@@ -246,22 +271,30 @@ class Components:
     conditioner: object
     reward: object
     manifest: dict
+    policy_init_rank0: bool = False
 
 
 def load_components(c, device):
     import torch
+    import torch.distributed as dist
 
     from ..models.finetune import FineTuneConfig
     from ..models.minimax_h3_assets import load_minimax_h3
-    # Sharding must precede large model CUDA placement. The native loader owns
-    # frozen encoder/decoder residency; runtime moves only the component in use.
+    finetune = FineTuneConfig(**c.model.options["finetune"])
+    distributed = dist.is_available() and dist.is_initialized()
+    non_primary = distributed and dist.get_rank() != 0
+    # A full FP32 policy per local rank can exhaust RAM before FSDP has a chance to shard it.
+    policy_init_rank0 = (distributed and torch.device(device).type == "cuda"
+                         and c.runtime.distributed == "fsdp" and finetune.mode == "full")
+    text_encoder_meta = non_primary and c.model.options["conditioning_device"] == "fsdp_cuda"
     adapter, conditioner, manifest = load_minimax_h3(c.model.checkpoint, revision=c.model.revision,
         device="cpu",
         dtype=torch.bfloat16, local_files_only=True,
-        finetune=FineTuneConfig(**c.model.options["finetune"]))
+        finetune=finetune, text_encoder_meta=text_encoder_meta,
+        transformer_meta=policy_init_rank0 and non_primary)
     reward = load_reward(c, device)
     manifest = {**manifest, "reward": reward.asset_identity}
-    return Components(adapter, conditioner, reward, manifest)
+    return Components(adapter, conditioner, reward, manifest, policy_init_rank0=policy_init_rank0)
 
 
 def run(c, *, resume=None, resume_rewind=False, evaluate_only=False):

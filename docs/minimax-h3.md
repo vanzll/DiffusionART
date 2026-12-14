@@ -375,7 +375,7 @@ changes the config fingerprint and must use a separate tuning attempt.
 
 ### Physical H3 batching
 
-The H3 runtime enables strict PyTorch deterministic algorithms and requires
+By default the H3 runtime enables strict PyTorch deterministic algorithms and requires
 `CUBLAS_WORKSPACE_CONFIG=:4096:8` before CUDA initialization. The supplied H3
 runtime shell sets this environment variable; callers embedding the runtime
 must set it before using CUDA. The runtime restores the caller's PyTorch flags
@@ -424,21 +424,88 @@ extension retains checkpoint parameter names and the pinned upstream source;
 it does not change the other model backends. All ranks follow the same module
 call order even when their text lengths and sigmas differ.
 
-Conditioner and transformer cannot both occupy an 80 GB GPU before sharding.
-Load on CPU and select trainable parameters before FSDP/shadows. The first
-integration explicitly keeps conditioning on CPU (`conditioning_device: cpu`)
-and stages decoding separately. At world size8, full FP32 master shards plus
-Adam moments already occupy about49.7 GB/rank before gradients or activations;
-a66.7 GB conditioner cannot then fit on an80 GB GPU. CPU text encoding can be
-slow and requires substantial host memory; record its cost. Native audio decode retains its FP32
-modules; applying a whole-VAE bf16 cast changes audio amplitude. Tiny models do
-not establish real-model memory feasibility. Before launching real weights,
-measure available host/cgroup memory as well: independent full-policy FP32
-materialization plus the conditioner and VAEs has a conservative upper bound
-of about210 GB/rank (1.68 TB for eight local ranks), before scorers and
-temporary buffers. Shared mmap pages may reduce physical usage, but this has
-not been measured. The current implementation does not implement rank0/meta
-initialization or automatically claim that eight80 GB GPUs are sufficient.
+### FSDP execution options
+
+To try
+the settings below, save the YAML next to the base recipe in
+`configs/examples/` and pass its path to the same training command.
+Start with a fresh output directory. Keep the options fixed across resumes.
+
+#### Eight GPU LoRA example
+
+```yaml
+extends: minimax_h3_art_posttrain_lora_8gpu.yaml
+name: minimax-h3-lora-fast
+model:
+  options:
+    conditioning_device: fsdp_cuda
+    native_lora_base: true
+    deterministic: false
+    fsdp_forward_prefetch: true
+    fsdp_no_sync: true
+    checkpoint_blocks: 42
+    decode_microbatch: 4
+    reward_staging_mode: model
+sampling:
+  microbatch: 4
+training:
+  microbatch: 1
+  allow_tf32: true
+```
+
+#### Full fine-tuning on 32 GPUs
+
+```yaml
+extends: minimax_h3_art_posttrain_full_32gpu.yaml
+name: minimax-h3-full-fast
+model:
+  options:
+    conditioning_device: fsdp_cuda
+    deterministic: false
+    fsdp_forward_prefetch: true
+    fsdp_no_sync: false
+    checkpoint_blocks: 50
+    decode_microbatch: 4
+    reward_staging_mode: model
+sampling:
+  microbatch: 4
+training:
+  microbatch: 2
+  allow_tf32: true
+```
+
+Both recipes inherit 32 prompts, eight samples per prompt and two optimizer
+updates per rollout. Training uses 124 frames at 480 × 864 and 11 scheduler
+boundaries (10 Euler transitions). The six reward weights are inherited.
+
+#### Memory and replay considerations
+
+- With full CUDA FSDP, rank zero loads the transformer weights. Other ranks
+  construct the transformer on meta and materialize each unit before FSDP
+  synchronizes it. Rank zero still needs RAM for the CPU weights.
+- The default conditioner runs on CPU. With `fsdp_cuda`, each rank stages
+  frozen Qwen shards on its GPU while encoding prompts. All ranks must
+  participate. This path uses FSDP1 internals and needs CUDA memory headroom.
+- `native_lora_base` keeps frozen BF16 and FP32 shards in their native
+  precision and trainable LoRA parameters in FP32. This changes the FSDP
+  layout. Leave it off for older all-FP32 checkpoints.
+- `fsdp_forward_prefetch` assumes a static execution order. `fsdp_no_sync`
+  defers gradient synchronization until the last microbatch of each update.
+  Both are off by default. Deferred synchronization can retain full gradients.
+- With gradient checkpointing enabled, omitting `checkpoint_blocks` wraps
+  all supported blocks. A number selects the first N main transformer blocks
+  and excludes the token refiner. Zero disables wrapping.
+- The default scorer processes one sample at a time. In `model` mode training
+  decodes up to `decode_microbatch` rows together (default one), caches RGB
+  and audio on CPU, and loads each scorer once. This trades host memory for
+  fewer transfers. Preview export still uses the row-wise path.
+- Relaxing determinism and enabling TF32 can change numerics. The all-visible
+  attention fast path can select a different SDPA kernel. Real padding stays
+  masked and context parallel joint attention keeps its global key mask.
+
+Keep the native audio decoder's FP32 modules. Casting the whole VAE to BF16
+changes audio amplitude. Check host and device memory before increasing the
+microbatch sizes. Validate changes with a fresh save and resume.
 
 ## Model and algorithm semantics
 

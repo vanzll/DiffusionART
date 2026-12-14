@@ -123,6 +123,93 @@ class AudioVideoReward:
                 native.mel.to("cpu")
 
     @torch.no_grad()
+    def score_batch(self, videos_u8, audios_ct, fps, sample_rate, video_prompts, audio_prompts, *, on_model_complete=None):
+        """Model-outer staging: move each scorer CPU->GPU ONCE for all N samples.
+
+        Preserve row order and the per-scorer transforms used by score().
+        """
+        count = len(videos_u8)
+        if (count == 0 or len(audios_ct) != count or len(video_prompts) != count or len(audio_prompts) != count
+                or any(not isinstance(p, str) or not p.strip() for p in (*video_prompts, *audio_prompts))):
+            raise ValueError("each row needs explicit nonempty video/audio reward text and decoded media")
+        extras = [
+            {"audio": audios_ct[i].detach().cpu(), "audio_layout": "CT",
+             "audio_sample_rate": sample_rate, "fps": fps, "media_kind": "video"}
+            for i in range(count)
+        ]
+        values = {key: [] for key in self.components}
+        diagnostics = {}
+        for name in self.components:
+            with self._active(name) as model:
+                async def compute_model():
+                    out = []
+                    for i in range(count):
+                        video, extra = videos_u8[i], extras[i]
+                        if name == "video_align":
+                            from ._native_av import videoalign
+                            res = await videoalign.compute_score(solution_image=video, ground_truth=video_prompts[i],
+                                extra_info=extra, reward_model=model, fps=fps,
+                                score_weights=[.5, 0., .5], score_means=[3.6757, 0., 2.8105],
+                                score_stds=[2.2476, 1., 2.5121])
+                        elif name == "hpsv3":
+                            from ._native_av import hpsv3_reward
+                            res = await hpsv3_reward.compute_score_hpsv3(None, video, video_prompts[i], extra,
+                                reward_model=model, reward_scale=1., num_frames=5,
+                                top_fraction=.3, score_cap=15, max_batch_size=5)
+                        elif name == "audiobox":
+                            from ._native_av import audiobox
+                            res = await audiobox.compute_score(extra_info=extra, reward_model=model,
+                                axis_weights={"CE": 1., "CU": 1., "PC": -1., "PQ": 1.}, score_scale=.025)
+                        elif name == "clap":
+                            from ._native_av import clap
+                            if self.full_duration:
+                                from .duration_windows import clap_window_seconds, score_windows
+                                res = await score_windows(video, extra, clap_window_seconds(self.models["clap"]),
+                                    lambda frames, info: clap.compute_score(None, frames, audio_prompts[i], info,
+                                        reward_model=model, score_scale=.5, score_offset=.5, score_min=0., score_max=1.))
+                            else:
+                                res = await clap.compute_score(None, video, audio_prompts[i], extra,
+                                    reward_model=model, score_scale=.5, score_offset=.5, score_min=0., score_max=1.)
+                        elif name == "desync":
+                            from ._native_av import desync
+                            if self.full_duration:
+                                from .duration_windows import score_windows
+                                window = desync._VIDEO_FRAMES / desync._TARGET_VIDEO_FPS
+                                res = await score_windows(video, extra, window,
+                                    lambda frames, info: desync.compute_score(solution_image=frames, extra_info=info,
+                                        reward_model=model, fps=fps))
+                            else:
+                                res = await desync.compute_score(solution_image=video, extra_info=extra,
+                                    reward_model=model, fps=fps)
+                        elif name == "imagebind":
+                            from ._native_av import imagebind
+                            res = await imagebind.compute_score(solution_image=video, extra_info=extra, reward_model=model)
+                        elif name == "pickscore":
+                            res = await model.infer(video, video_prompts[i])
+                        else:
+                            raise ValueError(f"unsupported AV scorer: {name}")
+                        out.append(res)
+                    return out
+                results = asyncio.run(compute_model())
+            if torch.device(self.device).type == "cuda":
+                torch.cuda.empty_cache()
+            for result in results:
+                score = float(result["score"])
+                if not math.isfinite(score):
+                    raise ValueError(f"nonfinite {name} reward")
+                values[name].append(score)
+                for raw_name, raw_value in result.items():
+                    if raw_name.endswith("_raw"):
+                        metric = raw_name if raw_name == "hpsv3_raw" else f"{name}/{raw_name}"
+                        if not math.isfinite(float(raw_value)):
+                            raise ValueError(f"nonfinite scorer diagnostic: {metric}")
+                        diagnostics.setdefault(metric, []).append(float(raw_value))
+            if on_model_complete is not None:
+                on_model_complete(name)
+        return AVScores({k: torch.tensor(v, dtype=torch.float32) for k, v in values.items()},
+                        {k: torch.tensor(v, dtype=torch.float32) for k, v in diagnostics.items()})
+
+    @torch.no_grad()
     def score(self, media, video_prompts, audio_prompts):
         validate_media(media)
         if (len(video_prompts) != len(media) or len(audio_prompts) != len(media)

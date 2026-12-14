@@ -146,6 +146,10 @@ def test_three_scorers_keep_prompt_audio_rate_and_restore_residency(monkeypatch)
     result = reward.score(media, ['visual text'], ['sound text'])
     assert set(result.components) == set(THREE_REWARD_WEIGHTS)
     assert result.components['pickscore'].item() == 22.
+    batched = reward.score_batch(media.video.transpose(1, 2).byte(), media.audio,
+                                 media.fps, media.sample_rate, ['visual text'], ['sound text'])
+    torch.testing.assert_close(batched.components, result.components)
+    torch.testing.assert_close(batched.diagnostics, result.diagnostics)
     assert all(model.device == torch.device('cpu') for model in models.values())
 
 
