@@ -27,9 +27,7 @@
 </p>
 
 ## News
-- 📰 **[2026.12.07]** [UniRL](https://github.com/Tencent-Hunyuan/UniRL/blob/main/unirl/algorithms/README.md#diffusionart) now supports DiffusionART and DiffusionART-Pairwise.
-
-- 📰 **[2026.11.13]** Diffusion-ART is now integrated by [RLinf](https://github.com/RLinf/RLinf) and [Flow-Factory](https://github.com/X-GenGroup/Flow-Factory)!
+- 📰 **[2026.12.16]** DiffusionART is now supported by [verl-omni](https://github.com/verl-project/verl-omni/blob/main/docs/algo/diffusionart.md), [UniRL](https://github.com/Tencent-Hunyuan/UniRL/blob/main/unirl/algorithms/README.md#diffusionart), [RLinf](https://github.com/RLinf/RLinf), and [Flow-Factory](https://github.com/X-GenGroup/Flow-Factory)!
 
 - 📰 **[2026.10.30]** Diffusion-ART is reported by [机器之心](https://mp.weixin.qq.com/s/i7VJo2lvycS6jppsJMcWjQ).
 
@@ -41,6 +39,8 @@
 
 <details>
 <summary><strong>Changelog</strong></summary>
+
+- **2026.12.07:** UniRL added support for DiffusionART and DiffusionART-Pairwise.
 
 - **2026.10.17:** ART now splits each prompt's trajectories evenly between its
   two update windows, retaining all prompts in each update to reduce gradient variance. Guidance still uses the full K-sample group.
