@@ -38,11 +38,15 @@ class MiniMaxH3Conditioner:
         return stage_native_components((self.text_encoder,), device)
 
     @torch.no_grad()
-    def encode(self, prompts):
+    def encode(self, prompts, *, device=None, dtype=None):
         from diffusers.modular_pipelines.minimax_h3.encoders import get_qwen3vl_prompt_embeds
         if not prompts or any(not isinstance(p, str) or not p for p in prompts):
             raise ValueError("H3 prompts must be nonempty strings")
-        parameter = next(self.text_encoder.parameters())
+        # Query text_encoder.model first so FSDP-wrapped GPU text_encoder.model resolves CUDA device/dtype.
+        target_mod = getattr(self.text_encoder, "model", self.text_encoder)
+        parameter = next(target_mod.parameters())
+        run_device = parameter.device if device is None else torch.device(device)
+        run_dtype = parameter.dtype if dtype is None else dtype
         embeds = []
         for prompt in prompts:
             ids = self.tokenizer(prompt, add_special_tokens=False)["input_ids"]
@@ -50,11 +54,11 @@ class MiniMaxH3Conditioner:
                 raise ValueError("H3 prompt tokenized to an empty sequence")
             embeds.append(get_qwen3vl_prompt_embeds(
                 self.text_encoder, self.processor, ids, {}, self.text_encoder_layer,
-                device=parameter.device, dtype=parameter.dtype,
+                device=run_device, dtype=run_dtype,
             )[0])
-        lengths = torch.tensor([len(e) for e in embeds], device=parameter.device)
+        lengths = torch.tensor([len(e) for e in embeds], device=run_device)
         padded = torch.nn.utils.rnn.pad_sequence(embeds, batch_first=True)
-        mask = torch.arange(padded.shape[1], device=parameter.device)[None] < lengths[:, None]
+        mask = torch.arange(padded.shape[1], device=run_device)[None] < lengths[:, None]
         return MiniMaxH3Conditioning(padded, mask)
 
 
@@ -147,9 +151,11 @@ def resolve_minimax_h3_assets(model_id=MODEL_ID, revision=MODEL_REVISION, *,
 
 def load_minimax_h3(model_id=MODEL_ID, revision=MODEL_REVISION, *, device="cpu",
                    dtype=torch.bfloat16, finetune=None, cache_dir=None,
-                   local_files_only=True):
+                   local_files_only=True, text_encoder_meta=False, transformer_meta=False):
     if torch.device(device).type != "cpu":
         raise ValueError("load H3 components on CPU, then shard policy and stage frozen modules explicitly")
+    if transformer_meta and (finetune is None or finetune.mode != "full"):
+        raise ValueError("H3 meta transformer initialization requires full fine-tuning")
     root, manifest = resolve_minimax_h3_assets(
         model_id, revision, cache_dir=cache_dir, local_files_only=local_files_only,
     )
@@ -176,18 +182,36 @@ def load_minimax_h3(model_id=MODEL_ID, revision=MODEL_REVISION, *, device="cpu",
 
     def load(cls, name):
         return cls.from_pretrained(root / name, torch_dtype=dtype, local_files_only=True)
-    transformer = load(MiniMaxH3Transformer3DModel, "transformer")
+    if transformer_meta:
+        config = MiniMaxH3Transformer3DModel.load_config(root / "transformer", local_files_only=True)
+        with torch.device("meta"):
+            transformer = MiniMaxH3Transformer3DModel.from_config(config).float()
+        transformer.requires_grad_(True)
+    else:
+        transformer = load(MiniMaxH3Transformer3DModel, "transformer").to(device)
     vae = load(AutoencoderKLMiniMaxH3, "vae").to(device)
     audio_vae = load(AutoencoderKLMiniMaxH3Audio, "audio_vae").to(device)
     # Mixed native precision is defined by _keep_in_fp32_modules; never cast the
     # whole component again with .to(dtype), which would discard that contract.
-    transformer = transformer.to(device)
     adapter = MiniMaxH3Adapter(transformer, vae, audio_vae)
-    if finetune is not None:
+    if finetune is not None and not transformer_meta:
         from .finetune import prepare_policy
         adapter.set_trainable_module(prepare_policy(transformer, finetune))
-    text_encoder = load(Qwen3VLForConditionalGeneration, "text_encoder").to(device)
-    text_encoder.requires_grad_(False).eval()
+    if text_encoder_meta:
+        from accelerate import init_empty_weights
+        cfg = Qwen3VLForConditionalGeneration.config_class.from_pretrained(
+            root / "text_encoder", local_files_only=True
+        )
+        with init_empty_weights():
+            text_encoder = Qwen3VLForConditionalGeneration(cfg)
+            # Cast ONLY parameters to dtype, preserving FP32 buffers (e.g. inv_freq)
+            # so FSDP sync_module_states broadcasts identical dtypes across ranks.
+            for p in text_encoder.parameters():
+                p.data = p.data.to(dtype)
+            text_encoder.requires_grad_(False).eval()
+    else:
+        text_encoder = load(Qwen3VLForConditionalGeneration, "text_encoder").to(device)
+        text_encoder.requires_grad_(False).eval()
     tokenizer = Qwen2TokenizerFast.from_pretrained(root / "tokenizer", local_files_only=True)
     processor = Qwen3VLProcessor.from_pretrained(root / "processor", local_files_only=True)
     return adapter, MiniMaxH3Conditioner(text_encoder, tokenizer, processor), manifest

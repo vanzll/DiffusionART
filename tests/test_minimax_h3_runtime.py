@@ -272,7 +272,8 @@ def _fsdp_worker(rank, config, directory):
         return session_factory(*args, **kwargs, init_method=f"file://{path}")
     runtime.distributed_session = make_session
     policy_wrapper = runtime.wrap_policy
-    runtime.wrap_policy = lambda model, c, device: policy_wrapper(model, c, device, block_types=(torch.nn.Linear,))
+    runtime.wrap_policy = lambda model, c, device, **kwargs: policy_wrapper(
+        model, c, device, block_types=(torch.nn.Linear,), **kwargs)
     original = replace(config, runtime=replace(config.runtime, output_dir=str(Path(directory) / "original"), distributed="fsdp"))
     created = []
     runtime.run(original, backend_api=fixture_api(created))
@@ -431,3 +432,26 @@ def test_flash_two_rank_fsdp_save_and_exact_resume(config_factory, tmp_path, mod
     test_real_two_rank_fsdp_six_fixture_paths_save_resume(flashed, tmp_path, "art", mode)
     rows = [json.loads(line) for line in (tmp_path / "original/metrics.jsonl").read_text().splitlines()]
     assert all(row["av/training_positions"] == (2 if selection == "high_noise" else 1) for row in rows)
+
+
+def test_execution_policy_uses_validated_resume_options(config_factory, monkeypatch):
+    original = config_factory()
+    options = {**original.model.options, "deterministic": False}
+    resolved = replace(original, model=replace(original.model, options=options))
+    calls = []
+
+    def validate(c):
+        assert c is resolved
+        calls.append("validate")
+        backend.validate_config(c)
+
+    def policy(*, deterministic):
+        assert deterministic is False
+        calls.append("policy")
+        raise RuntimeError("stop before distributed setup")
+
+    monkeypatch.setattr(runtime, "prepare_resume_config", lambda c, request: (resolved, None))
+    monkeypatch.setattr(runtime, "execution_policy", policy)
+    with pytest.raises(RuntimeError, match="stop before distributed setup"):
+        runtime.run(original, resume="latest", backend_api=SimpleNamespace(validate_config=validate))
+    assert calls == ["validate", "policy"]

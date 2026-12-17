@@ -116,16 +116,21 @@ class MiniMaxH3Transformer3DModel(native.MiniMaxH3Transformer3DModel):
         video = self.proj_in(hidden_states.to(get_parameter_dtype(self.proj_in)))
         audio = self.audio_proj_in(audio_hidden_states.to(get_parameter_dtype(self.audio_proj_in)))
         # Invalid padded values cannot enter a projection or receive gradients.
-        text = encoder_hidden_states.masked_fill(~text_mask[..., None], 0)
+        all_text_valid = bool(text_mask.all())
+        text = encoder_hidden_states if all_text_valid else encoder_hidden_states.masked_fill(~text_mask[..., None], 0)
         text = self.context_embedder(text.to(get_parameter_dtype(self.context_embedder)))
-        text = self.token_refiner(text, text_mask[:, None, None, :])
+        text = self.token_refiner(text, None if all_text_valid else text_mask[:, None, None, :])
         packed = text.new_zeros((batch, length, text.shape[-1]))
         packed = packed.index_copy(1, text_indices, text)
         packed = packed.index_copy(1, video_indices, video.to(text.dtype))
         packed = packed.index_copy(1, audio_indices, audio.to(text.dtype))
-        valid = torch.ones((batch, length), dtype=torch.bool, device=packed.device)
-        valid[:, text_indices] = text_mask
-        attention_mask = valid[:, None, None, :]
+        if all_text_valid and parallel is None:
+            # CP needs the complete mask to recover the global key length.
+            attention_mask = None
+        else:
+            valid = torch.ones((batch, length), dtype=torch.bool, device=packed.device)
+            valid[:, text_indices] = text_mask
+            attention_mask = valid[:, None, None, :]
         temb = self.time_embedder(self.time_proj(timestep).to(get_parameter_dtype(self.time_embedder)))
         adaln_indices = timestep_indices * native.MINIMAX_H3_MODALITY_NUM + token_tags[None]
         if parallel is not None:
