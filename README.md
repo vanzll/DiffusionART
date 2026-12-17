@@ -27,6 +27,8 @@
 </p>
 
 ## News
+- **[2026.12.17]** We released our [insight paper](https://arxiv.org/abs/2612.26994) and [bilingual blog](https://vanzll.github.io/blog/diffusion-rl/) on scaling diffusion RL. We explore why training fewer denoising steps can improve learning, what makes training unstable, and how to put these insights to work with DiffusionART-Flash on MiniMax-H3.
+
 - 📰 **[2026.12.16]** DiffusionART and DiffusionART-Flash are now integrated by [verl-omni](https://github.com/verl-project/verl-omni/blob/main/docs/algo/diffusionart.md). [UniRL](https://github.com/Tencent-Hunyuan/UniRL/blob/main/unirl/algorithms/README.md#diffusionart), [RLinf](https://github.com/RLinf/RLinf), and [Flow-Factory](https://github.com/X-GenGroup/Flow-Factory) also support DiffusionART.
 
 - 📰 **[2026.10.30]** Diffusion-ART is reported by [机器之心](https://mp.weixin.qq.com/s/i7VJo2lvycS6jppsJMcWjQ).
@@ -442,6 +444,32 @@ If you find DiffusionART inspiring or useful for your projects, please consider 
   archivePrefix={arXiv},
   primaryClass={cs.LG},
   url={https://arxiv.org/abs/2610.12572},
+}
+```
+
+If you find our insights useful, please consider citing our [blog](https://vanzll.github.io/blog/diffusion-rl/) and [insight paper](https://arxiv.org/abs/2612.26994):
+
+```bibtex
+@misc{wan2026scalingdiffusionrl,
+  author = {Zhenglin Wan},
+  title = {Scaling Diffusion Reinforcement Learning: Observations, Insights, and Recipes},
+  year = {2026},
+  publisher = {Zenodo},
+  version = {1.1},
+  doi = {10.5281/zenodo.25287949},
+  url = {https://vanzll.github.io/blog/diffusion-rl/}
+}
+```
+
+```bibtex
+@misc{wan2026superchargingvisualgenerationobservations,
+  title={Supercharging Visual Generation: Observations, Insights, and Recipes for Scaling Diffusion Reinforcement Learning},
+  author={Zhenglin Wan and Jiayu Chen and Weijia Mao and Pengfei Zhou and Wangbo Zhao and Fangyuan Kong and Pengfei Wan and Kun Gai and Yang You},
+  year={2026},
+  eprint={2612.26994},
+  archivePrefix={arXiv},
+  primaryClass={cs.LG},
+  url={https://arxiv.org/abs/2612.26994},
 }
 ```
 
