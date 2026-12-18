@@ -27,7 +27,7 @@
 </p>
 
 ## News
-- **[2026.12.17]** We released our [insight paper](https://arxiv.org/abs/2612.26994) and [bilingual blog](https://vanzll.github.io/blog/diffusion-rl/) on scaling diffusion RL. We explore why training fewer denoising steps can improve learning, what makes training unstable, and how to put these insights to work with DiffusionART-Flash on MiniMax-H3.
+- **[2026.12.17]** We released our [insight and recipe report](https://arxiv.org/abs/2612.26994) and [blog](https://vanzll.github.io/blog/diffusion-rl/) on scaling diffusion RL for visual generation. We hope these insights and recipes could inspire future research and help with industrial applications.
 
 - 📰 **[2026.12.16]** DiffusionART and DiffusionART-Flash are now integrated by [verl-omni](https://github.com/verl-project/verl-omni/blob/main/docs/algo/diffusionart.md). [UniRL](https://github.com/Tencent-Hunyuan/UniRL/blob/main/unirl/algorithms/README.md#diffusionart), [RLinf](https://github.com/RLinf/RLinf), and [Flow-Factory](https://github.com/X-GenGroup/Flow-Factory) also support DiffusionART.
 
