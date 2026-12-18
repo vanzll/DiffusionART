@@ -2,7 +2,7 @@
   <img src="assets/readme/logo.svg" width="560" alt="DiffusionART">
 </p>
 
-<p align="center"><strong>Efficient, stable and scalable reinforcement of diffusion models</strong></p>
+<p align="center"><strong>Efficient, stable and scalable reinforcement of diffusion models</strong><br><strong>ICLR 2027</strong></p>
 <p align="center">Text-to-image &nbsp;&middot;&nbsp; Text-to-video &nbsp;&middot;&nbsp; Image-to-video &nbsp;&middot;&nbsp; Omni</p>
 
 <a id="paper"></a>
@@ -27,6 +27,8 @@
 </p>
 
 ## News
+- 🎉 **[2026.12.17]** [DiffusionART](https://arxiv.org/abs/2610.12572) has been accepted to **ICLR 2027**!
+
 - **[2026.12.17]** We released our [insight and recipe report](https://arxiv.org/abs/2612.26994) and [blog](https://vanzll.github.io/blog/diffusion-rl/) on scaling diffusion RL for visual generation. We hope these insights and recipes could inspire future research and help with industrial applications.
 
 - 📰 **[2026.12.16]** DiffusionART and DiffusionART-Flash are now integrated by [verl-omni](https://github.com/verl-project/verl-omni/blob/main/docs/algo/diffusionart.md). [UniRL](https://github.com/Tencent-Hunyuan/UniRL/blob/main/unirl/algorithms/README.md#diffusionart), [RLinf](https://github.com/RLinf/RLinf), and [Flow-Factory](https://github.com/X-GenGroup/Flow-Factory) also support DiffusionART.
