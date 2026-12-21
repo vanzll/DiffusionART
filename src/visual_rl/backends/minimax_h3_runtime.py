@@ -88,14 +88,19 @@ def sigma_schedules(boundaries, *, video_shift=12., audio_shift=3.):
     return tuple(shift * base / (1 + (shift - 1) * base) for shift in (video_shift, audio_shift))
 
 
-def wrap_policy(model, c, device, *, block_types=None):
-    """FSDP1 FP32 masters; isolate trainable LoRA leaves from frozen bases."""
+def wrap_policy(model, c, device, *, block_types=None, policy_init_rank0=False):
+    """FSDP1 FP32 trainable masters; preserve native BF16/FP32 frozen bases in LoRA."""
     if block_types is None:
         from ..models.minimax_h3 import native_h3_block_types
         block_types = native_h3_block_types()
     if not block_types:
         raise ValueError("explicit H3 native block classes required")
-    model.float()
+    lora = c.model.options["finetune"]["mode"] == "lora"
+    native_frozen = lora and c.model.options.get("native_lora_base", False)
+    if not native_frozen:
+        model.float()
+    elif any(p.dtype != torch.float32 for p in model.parameters() if p.requires_grad):
+        raise ValueError("H3 LoRA trainable parameters must be FP32 before FSDP wrapping")
     if hasattr(model, "gradient_checkpointing"):
         model.gradient_checkpointing = False
     from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
@@ -105,17 +110,20 @@ def wrap_policy(model, c, device, *, block_types=None):
     )
     from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
     from torch.distributed.fsdp import MixedPrecision, ShardingStrategy
-    lora = c.model.options["finetune"]["mode"] == "lora"
     # The fixed native forward queries these objects with get_parameter_dtype
     # BEFORE calling them. Parent flattening leaves original leaves without
     # registered Parameters, so each queried object must retain its own FSDP
-    # flat Parameter. No upstream helper or global monkeypatch is changed.
+    # flat Parameter. audio_proj_out is also a _keep_in_fp32_modules boundary
+    # unit and must stay isolated from BF16 root norms when frozen bases stay BF16.
     dtype_units = set()
     for module in model.modules():
         name = type(module).__name__
         if name == "MiniMaxH3Transformer3DModel":
             dtype_units.update(id(getattr(module, attribute)) for attribute in (
-                "proj_in", "audio_proj_in", "context_embedder", "time_embedder", "proj_out"))
+                "proj_in", "audio_proj_in", "context_embedder", "time_embedder",
+                "proj_out"))
+            if native_frozen:
+                dtype_units.add(id(module.audio_proj_out))
         elif name in {"MiniMaxH3AdaLayerNormModulation", "MiniMaxH3AdaLayerNormOut"}:
             dtype_units.add(id(module.linear))
     def auto_wrap(module, recurse, nonwrapped_numel):
@@ -123,15 +131,107 @@ def wrap_policy(model, c, device, *, block_types=None):
             return True
         leaf = lora and not list(module.children()) and any(p.requires_grad for p in module.parameters(recurse=False))
         return isinstance(module, tuple(block_types)) or leaf or id(module) in dtype_units
+    mixed_precision = None if native_frozen else MixedPrecision(
+        param_dtype=torch.float32, reduce_dtype=torch.float32,
+        buffer_dtype=torch.float32, cast_forward_inputs=False)
+    forward_prefetch = bool(c.model.options.get("fsdp_forward_prefetch", False))
+
+    def materialize_policy_module(module):
+        if (any(p.is_meta for p in module.parameters(recurse=False))
+                or any(b.is_meta for b in module.buffers(recurse=False))):
+            module.to_empty(device=device, recurse=False)
+
     model = FSDP(model, device_id=device, auto_wrap_policy=auto_wrap,
         sharding_strategy=ShardingStrategy.FULL_SHARD, use_orig_params=False,
-        mixed_precision=MixedPrecision(param_dtype=torch.float32, reduce_dtype=torch.float32,
-            buffer_dtype=torch.float32, cast_forward_inputs=False), limit_all_gathers=True)
+        mixed_precision=mixed_precision, limit_all_gathers=True,
+        sync_module_states=policy_init_rank0,
+        param_init_fn=materialize_policy_module if policy_init_rank0 else None,
+        forward_prefetch=forward_prefetch)
+    if native_frozen:
+        model._h3_native_frozen = True
     if c.model.options["gradient_checkpointing"]:
-        apply_activation_checkpointing(model,
-            checkpoint_wrapper_fn=partial(checkpoint_wrapper, checkpoint_impl=CheckpointImpl.NO_REENTRANT),
-            check_fn=lambda module: isinstance(module, tuple(block_types)))
+        limit = c.model.options.get("checkpoint_blocks")
+        selected = None
+        if limit is not None:
+            blocks = [m for m in model.modules() if isinstance(m, block_types[0])]
+            selected = set(blocks[:limit])
+
+        def check_fn(module):
+            return isinstance(module, tuple(block_types)) if selected is None else module in selected
+
+        if selected is None or selected:
+            apply_activation_checkpointing(model,
+                checkpoint_wrapper_fn=partial(checkpoint_wrapper, checkpoint_impl=CheckpointImpl.NO_REENTRANT),
+                check_fn=check_fn)
     return model
+
+
+def _move_fsdp_shards(fsdp_module, device):
+    """Move FSDP1 flat_param local shards and module buffers between CPU and CUDA."""
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+    device = torch.device(device)
+    if device.type == "cpu":
+        release_policy(fsdp_module)
+    for unit in FSDP.fsdp_modules(fsdp_module):
+        handle = unit._handle
+        if handle is not None:
+            moved = handle.flat_param.data.to(device)
+            handle.flat_param.data = moved
+            if hasattr(handle.flat_param, "_local_shard"):
+                handle.flat_param._local_shard = moved
+            # Also update original-param views when use_orig_params=True
+            if getattr(handle, "_use_orig_params", False):
+                for p in unit.parameters(recurse=False):
+                    if p.device != device:
+                        p.data = p.data.to(device)
+    fsdp_module.to(device)
+
+
+@contextmanager
+def staged_fsdp(fsdp_module, device):
+    """Stage FSDP1 shards to GPU for inference, then reshard and offload completely to CPU."""
+    device = torch.device(device)
+    _move_fsdp_shards(fsdp_module, device)
+    try:
+        yield fsdp_module
+    finally:
+        _move_fsdp_shards(fsdp_module, "cpu")
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+
+def wrap_conditioner_fsdp(text_encoder, device, rank):
+    """Shard frozen Qwen3-VL text_encoder.model across FSDP ranks (~7.6 GiB/GPU on 8 GPUs)."""
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+    from torch.distributed.fsdp import ShardingStrategy
+    from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLTextDecoderLayer
+
+    def te_auto_wrap(module, recurse, nonwrapped_numel):
+        if recurse:
+            return True
+        return isinstance(module, Qwen3VLTextDecoderLayer)
+
+    def param_init_fn(module):
+        if (any(p.is_meta for p in module.parameters(recurse=False))
+                or any(b.is_meta for b in module.buffers(recurse=False))):
+            module.to_empty(device=device, recurse=False)
+
+    text_encoder.model = FSDP(
+        text_encoder.model,
+        device_id=device,
+        auto_wrap_policy=te_auto_wrap,
+        sharding_strategy=ShardingStrategy.FULL_SHARD,
+        use_orig_params=True,
+        limit_all_gathers=True,
+        forward_prefetch=True,
+        sync_module_states=True,
+        param_init_fn=param_init_fn if rank != 0 else None,
+    )
+    # Keep local shards on CPU between conditioning passes.
+    _move_fsdp_shards(text_encoder.model, "cpu")
+    if torch.device(device).type == "cuda":
+        torch.cuda.empty_cache()
+    return text_encoder
 
 
 def release_policy(model):
@@ -168,13 +268,19 @@ def _active_policy(parts, session):
         parts.adapter.trainable_module.to(session.device)
 
 
-def prediction_callback(parts, rows, repeats, session):
+def prediction_callback(parts, rows, repeats, session, *, conditioning_device="cpu"):
     """Encode once per prompt, keep conditioning on CPU, select original rows."""
     _idle_policy(parts, session)
-    # CPU is deliberate: 66.7GB frozen conditioner plus FP32 FSDP policy
-    # shards/Adam moments cannot coexist on an 80GB training GPU.
-    with staged(parts.conditioner.text_encoder, "cpu"):
-        conditioning = parts.conditioner.encode([row.text for row in rows]).to("cpu")
+    if conditioning_device == "fsdp_cuda":
+        # Stage the local shards only while encoding the prompts.
+        with staged_fsdp(parts.conditioner.text_encoder.model, session.device):
+            conditioning = parts.conditioner.encode(
+                [row.text for row in rows], device=session.device, dtype=torch.bfloat16
+            ).to("cpu")
+    else:
+        # CPU default for full-FP32 FSDP recipes where 66.7GB conditioner cannot fit unsharded.
+        with staged(parts.conditioner.text_encoder, "cpu"):
+            conditioning = parts.conditioner.encode([row.text for row in rows]).to("cpu")
     indices = torch.arange(len(rows)).repeat_interleave(repeats)
     conditioning = conditioning.select(indices)
     def predict(state, video_sigma, audio_sigma, original_rows):
@@ -236,8 +342,33 @@ def score_endpoints(parts, endpoints, rows, repeats, session, *, save_directory=
     """Decode bounded rows with only VAEs resident; score canonical media."""
     _idle_policy(parts, session)
     video_text, audio_text = backend.reward_text(rows, repeats)
-    scores, diagnostics, paths = {}, {}, []
     event("decode_reward_begin", samples=len(endpoints))
+    staging_mode = "sample" if c is None else c.model.options.get("reward_staging_mode", "sample")
+    decode_mb = 1 if c is None else c.model.options.get("decode_microbatch", 1)
+    if save_directory is None and staging_mode == "model" and hasattr(parts.reward, "score_batch"):
+        # Cache decoded RGB on CPU so each scorer can be staged once per rollout.
+        videos_u8, audios_ct = [], []
+        fps = sample_rate = None
+        with staged(parts.adapter.vae, session.device), staged(parts.adapter.audio_vae, session.device):
+            for start in range(0, len(endpoints), decode_mb):
+                stop = min(start + decode_mb, len(endpoints))
+                media = parts.adapter.decode(endpoints.select(slice(start, stop)).to(session.device))
+                validate_media(media)
+                fps, sample_rate = media.fps, media.sample_rate
+                for j in range(len(media)):
+                    videos_u8.append(
+                        media.video[j].detach().cpu().permute(1, 0, 2, 3).mul(255).round().to(torch.uint8)
+                    )
+                    audios_ct.append(media.audio[j].detach().cpu())
+                # Release the decoded GPU batch before the next decode or scorer staging.
+                del media
+        event("decode_complete", samples=len(endpoints), decode_microbatch=decode_mb)
+        scores_obj = parts.reward.score_batch(
+            videos_u8, audios_ct, fps, sample_rate, video_text, audio_text,
+            on_model_complete=lambda name: event("reward_model_complete", scorer=name, samples=len(endpoints)),
+        )
+        return [], scores_obj
+    scores, diagnostics, paths = {}, {}, []
     for index in range(len(endpoints)):
         # Both native VAEs are needed for adapter.decode; the policy and text
         # encoder have already released their unsharded GPU residency.
@@ -364,8 +495,9 @@ def _prepare_objective(c, parts, cache, predict, local_scores, population, group
         # No live backward graph exists here. Complete all frozen-policy
         # collective forwards, then restore current shards before U2.
         with reference.use_reference(session):
+            reference_microbatch = max(c.sampling.microbatch, c.training.microbatch)
             reference_predictions = prepare_reference_predictions(
-                cache, predict, session.device, c.training.microbatch)
+                cache, predict, session.device, reference_microbatch)
     if c.algorithm.name == "diffusionart":
         return session.local("AV ART complete-group objective", lambda: prepare_art_objective(cache, predict,
             local["video"], local["audio"], groups, session.device, covariance_options=c.algorithm.options["covariance"],
@@ -433,11 +565,19 @@ def _evaluate_duration(session, c, parts, dataset, step, root):
         valid = index < len(dataset.rows)
         row = dataset.rows[index if valid else 0]
         seed = (c.seed if c.evaluation.seed is None else c.evaluation.seed) + (index if valid else 0)
-        def prepare():
-            predict = prediction_callback(parts, [row], 1, session)
-            generator = torch.Generator().manual_seed(seed)
-            return predict, generator, _noise(parts, c, 1, generator, evaluation=True)
-        predict, generator, noise = session.local("AV evaluation conditioning", prepare)
+        cond_dev = c.model.options.get("conditioning_device", "cpu")
+        if cond_dev == "fsdp_cuda":
+            predict = prediction_callback(parts, [row], 1, session, conditioning_device=cond_dev)
+            def make_eval_noise():
+                generator = torch.Generator().manual_seed(seed)
+                return generator, _noise(parts, c, 1, generator, evaluation=True)
+            generator, noise = session.local("AV evaluation noise", make_eval_noise)
+        else:
+            def prepare():
+                predict = prediction_callback(parts, [row], 1, session, conditioning_device=cond_dev)
+                generator = torch.Generator().manual_seed(seed)
+                return predict, generator, _noise(parts, c, 1, generator, evaluation=True)
+            predict, generator, noise = session.local("AV evaluation conditioning", prepare)
         cache = collect(parts, c, predict, noise, sigmas, session, generator, rollout_index=0, evaluation=True)
         def score():
             if not valid:
@@ -527,28 +667,29 @@ def _completed_duration_evaluation(c, dataset, step, root):
     return False
 
 
-@execution_policy()
 def run(c, *, resume=None, resume_rewind=False, evaluate_only=False, backend_api=None):
-    event("execution_policy", deterministic_algorithms=torch.are_deterministic_algorithms_enabled(),
-          cublas_workspace_config=os.environ["CUBLAS_WORKSPACE_CONFIG"])
     api = backend if backend_api is None else backend_api
     if evaluate_only and c.model.options.get("context_parallel_size", 1) > 1:
         raise ConfigError("H3 CP2 supports training only; evaluation ownership is not implemented")
     validate_resume_request(resume, resume_rewind, evaluate_only)
     c, resume = prepare_resume_config(c, resume)
     api.validate_config(c)
-    identity = launch_identity(c.runtime.distributed)
-    parallel = H3Parallel.from_config(c, identity)
-    prompts = parallel.local_prompt_count(c.sampling.prompts_per_rollout)
-    if c.runtime.distributed == "fsdp" and identity.world_size < 2:
-        raise ConfigError("H3 full-shard checkpoint/shadow requires two or more ranks")
-    timeout = float(os.environ.get("VISUAL_RL_COLLECTIVE_TIMEOUT_SECONDS", "300"))
-    with distributed_session(c.runtime.distributed, device=c.runtime.device, timeout_seconds=timeout) as session, native_failure_fence():
-        session.require_same_digest(c.fingerprint())
-        session.agree({"resume": None if resume is None else str(Path(resume).absolute()),
-                       "rewind": resume_rewind, "evaluate_only": evaluate_only})
-        return _run(session, c, prompts, resume, api, resume_rewind=resume_rewind,
-                    evaluate_only=evaluate_only, parallel=parallel)
+    deterministic = c.model.options.get("deterministic", True)
+    with execution_policy(deterministic=deterministic):
+        event("execution_policy", deterministic_algorithms=torch.are_deterministic_algorithms_enabled(),
+              cublas_workspace_config=os.environ.get("CUBLAS_WORKSPACE_CONFIG"))
+        identity = launch_identity(c.runtime.distributed)
+        parallel = H3Parallel.from_config(c, identity)
+        prompts = parallel.local_prompt_count(c.sampling.prompts_per_rollout)
+        if c.runtime.distributed == "fsdp" and identity.world_size < 2:
+            raise ConfigError("H3 full-shard checkpoint/shadow requires two or more ranks")
+        timeout = float(os.environ.get("VISUAL_RL_COLLECTIVE_TIMEOUT_SECONDS", "300"))
+        with distributed_session(c.runtime.distributed, device=c.runtime.device, timeout_seconds=timeout) as session, native_failure_fence():
+            session.require_same_digest(c.fingerprint())
+            session.agree({"resume": None if resume is None else str(Path(resume).absolute()),
+                           "rewind": resume_rewind, "evaluate_only": evaluate_only})
+            return _run(session, c, prompts, resume, api, resume_rewind=resume_rewind,
+                        evaluate_only=evaluate_only, parallel=parallel)
 
 
 def _run(session, c, prompts, resume, api, *, resume_rewind, evaluate_only, parallel=None):
@@ -590,17 +731,26 @@ def _run(session, c, prompts, resume, api, *, resume_rewind, evaluate_only, para
             session.local("AV resume asset identity", check_assets)
         model = parts.adapter.trainable_module
         enable_context_parallel(model, parallel)
-        # Loading on CPU is an explicit backend contract, before FSDP/optimizer.
-        if any(p.device.type != "cpu" for p in model.parameters()):
-            raise ConfigError("H3 components must load policy on CPU before runtime placement")
-        inventory = session.local("AV parameter inventory", lambda: parameter_inventory(model))
-        session.agree(inventory)
+        policy_init_rank0 = getattr(parts, "policy_init_rank0", False)
+
+        def inspect_policy():
+            expected_device = "meta" if policy_init_rank0 and session.identity.rank != 0 else "cpu"
+            if any(p.device.type != expected_device for p in model.parameters()):
+                raise ConfigError(f"H3 policy parameters must be on {expected_device} before runtime placement")
+            return parameter_inventory(model)
+
+        inventory = session.local("AV parameter inventory", inspect_policy)
+        session.agree({"parameters": inventory, "policy_init_rank0": policy_init_rank0})
         trace = BatchTrace(os.environ.get("H3_TRACE_BATCH_SHAPES") == "1")
         trace.install(model)
         resources.callback(trace.close)
         if session.distributed:
-            event("full_shard_wrap_begin", world_size=world)
-            model = wrap_policy(model, c, session.device)
+            if c.model.options.get("conditioning_device") == "fsdp_cuda":
+                event("conditioner_fsdp_wrap_begin", world_size=world)
+                wrap_conditioner_fsdp(parts.conditioner.text_encoder, session.device, session.identity.rank)
+                event("conditioner_fsdp_wrap_complete", world_size=world)
+            event("full_shard_wrap_begin", world_size=world, policy_init_rank0=policy_init_rank0)
+            model = wrap_policy(model, c, session.device, policy_init_rank0=policy_init_rank0)
             event("full_shard_wrap_complete", world_size=world)
         else:
             if c.model.options["gradient_checkpointing"] and hasattr(model, "enable_gradient_checkpointing"):
@@ -688,13 +838,23 @@ def _run(session, c, prompts, resume, api, *, resume_rewind, evaluate_only, para
                 session.agree({"rollout_frames": workload.sampling.frames,
                                "completed_rollouts": progress.completed_rollouts})
                 phase = time.monotonic()
-                def prepare():
-                    rows = stream.take(c.sampling.prompts_per_rollout,
-                                       rank=parallel.dp_rank, world_size=parallel.dp_world)
-                    predict = prediction_callback(parts, rows, k, session)
-                    noise = _noise(parts, workload, prompts * k, generator)
-                    return rows, predict, noise
-                rows, predict, noise = session.local("AV rollout conditioning", prepare)
+                cond_dev = c.model.options.get("conditioning_device", "cpu")
+                if cond_dev == "fsdp_cuda":
+                    def take_and_noise():
+                        rows = stream.take(c.sampling.prompts_per_rollout,
+                                           rank=parallel.dp_rank, world_size=parallel.dp_world)
+                        noise = _noise(parts, workload, prompts * k, generator)
+                        return rows, noise
+                    rows, noise = session.local("AV rollout prompts and noise", take_and_noise)
+                    predict = prediction_callback(parts, rows, k, session, conditioning_device=cond_dev)
+                else:
+                    def prepare():
+                        rows = stream.take(c.sampling.prompts_per_rollout,
+                                           rank=parallel.dp_rank, world_size=parallel.dp_world)
+                        predict = prediction_callback(parts, rows, k, session, conditioning_device=cond_dev)
+                        noise = _noise(parts, workload, prompts * k, generator)
+                        return rows, predict, noise
+                    rows, predict, noise = session.local("AV rollout conditioning", prepare)
                 event("conditioning_complete", rollout_attempt=progress.attempts, optimizer_steps=progress.optimizer_steps)
                 if nft is not None:
                     with nft.use_old(session):
@@ -705,13 +865,13 @@ def _run(session, c, prompts, resume, api, *, resume_rewind, evaluate_only, para
                 event("rollout_complete", optimizer_steps=progress.optimizer_steps, seconds=rollout_seconds)
                 phase = time.monotonic()
                 if parallel.degree == 1:
-                    _, scores = session.local("AV decode and five rewards", lambda: score_endpoints(parts, cache.endpoints, rows, k, session))
+                    _, scores = session.local("AV decode and five rewards", lambda: score_endpoints(parts, cache.endpoints, rows, k, session, c=c))
                     population = global_scores(session, scores)
                 else:
                     # Exactly DP32 leaders score the unique P32*K8 trajectories.
                     # Coordinate failures globally before the CP object broadcast.
                     scored = session.local("H3 CP leader decode and rewards", lambda:
-                        score_endpoints(parts, cache.endpoints, rows, k, session) if parallel.cp_rank == 0 else None)
+                        score_endpoints(parts, cache.endpoints, rows, k, session, c=c) if parallel.cp_rank == 0 else None)
                     payload = [scored[1] if scored is not None else None]
                     dist.broadcast_object_list(payload, src=parallel.dp_rank * parallel.degree,
                                                group=parallel.cp_group, device=session.device)
@@ -755,7 +915,8 @@ def _run(session, c, prompts, resume, api, *, resume_rewind, evaluate_only, para
                 phase = time.monotonic()
                 metrics = run_av_updates(model, optimizer, objective, groups,
                     algorithm={"diffusionart": "art", "diffusionnft": "nft", "flow_grpo_fast": "flow_grpo_fast"}[c.algorithm.name],
-                    microbatch=c.training.microbatch, max_grad_norm=c.training.grad_clip, state=nft)
+                    microbatch=c.training.microbatch, max_grad_norm=c.training.grad_clip, state=nft,
+                    fsdp_no_sync=bool(c.model.options.get("fsdp_no_sync", False)))
                 update_seconds = time.monotonic() - phase
                 actual = int(metrics["train/optimizer_steps_per_rollout"])
                 progress.optimizer_steps += actual

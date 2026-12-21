@@ -97,3 +97,29 @@ def test_art_full_32gpu_preserves_science_and_allows_microbatch_tuning(bindings)
     tuned = load_config(path, {'sampling': {'microbatch': 2}, 'training': {'microbatch': 4}})
     assert get_backend(tuned).name == 'minimax_h3'
     assert tuned.sampling.samples_per_prompt == 8
+
+
+@pytest.mark.parametrize("options", [
+    {"fsdp_no_sync": 1}, {"checkpoint_blocks": -1}, {"decode_microbatch": 0},
+    {"reward_staging_mode": "unknown"}, {"native_lora_base": True},
+    {"fsdp_forward_prefetch": "no"}, {"deterministic": 0},
+])
+def test_h3_rejects_invalid_execution_options(bindings, options):
+    with pytest.raises(ConfigError):
+        get_backend(recipe("art", "full", {"model": {"options": options}}))
+
+
+@pytest.mark.parametrize("mode", ["lora_8gpu", "full_32gpu"])
+def test_h3_fast_posttraining_overrides(bindings, monkeypatch, tmp_path, mode):
+    monkeypatch.setenv("H3_OMNINFT_DATA_ROOT", str(tmp_path))
+    monkeypatch.setenv("H3_OUTPUT_DIR", str(tmp_path / "output"))
+    root = Path(__file__).resolve().parents[1]
+    path = root / f"configs/examples/minimax_h3_art_posttrain_{mode}.yaml"
+    lora = mode == "lora_8gpu"
+    options = dict(conditioning_device="fsdp_cuda", deterministic=False,
+                   native_lora_base=lora, fsdp_forward_prefetch=True, fsdp_no_sync=lora,
+                   checkpoint_blocks=42 if lora else 50, decode_microbatch=4, reward_staging_mode="model")
+    c = load_config(path, {"model": {"options": options}, "sampling": {"microbatch": 4},
+                           "training": {"microbatch": 1 if lora else 2, "allow_tf32": True}})
+    assert get_backend(c).name == "minimax_h3"
+    assert (c.sampling.steps, c.sampling.frames, updates_per_rollout(c)) == (11, 124, 2)

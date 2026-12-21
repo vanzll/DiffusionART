@@ -162,3 +162,31 @@ def test_staging_restores_cpu_on_failure():
         with reward._active("clap"):
             raise RuntimeError("scoring failed")
     assert reward.models["clap"].device == torch.device("cpu")
+
+
+@pytest.mark.parametrize("six", [False, True])
+def test_model_staging_preserves_scores_and_row_order(monkeypatch, six):
+    from visual_rl.rewards import _native_av
+    from visual_rl.rewards.audio_video import COMPONENTS, SIX_COMPONENTS
+
+    async def score(*args, **kwargs):
+        extra = kwargs["extra_info"] if "extra_info" in kwargs else args[3]
+        value = float(extra["audio"].mean())
+        return {"score": value, "test_raw": value + 1}
+
+    for name in ("videoalign", "audiobox", "desync", "hpsv3_reward", "clap", "imagebind"):
+        monkeypatch.setattr(_native_av, name, SimpleNamespace(
+            compute_score=score, compute_score_hpsv3=score), raising=False)
+    keys = SIX_COMPONENTS if six else COMPONENTS
+    models = {name: SimpleNamespace(model=torch.nn.Identity(), mel=torch.nn.Identity()) for name in keys}
+    models["hpsv3"]._inferencer = SimpleNamespace(model=torch.nn.Identity())
+    reward = AudioVideoReward(models)
+    media = AVMedia(torch.zeros(2, 3, 8, 2, 2), torch.arange(2.).view(2, 1, 1).expand(2, 2, 8), 8., 8)
+    prompts = ["one", "two"]
+    expected = reward.score(media, prompts, prompts)
+    staged = []
+    actual = reward.score_batch(media.video.transpose(1, 2).byte(), media.audio, 8., 8,
+                                prompts, prompts, on_model_complete=staged.append)
+    assert staged == list(keys)
+    torch.testing.assert_close(actual.components, expected.components)
+    torch.testing.assert_close(actual.diagnostics, expected.diagnostics)

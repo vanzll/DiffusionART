@@ -65,7 +65,7 @@ def _has_global_guidance(model, active):
 
 def run_av_updates(model, optimizer, objective, groups, *, algorithm: str, microbatch: int,
                    max_grad_norm: float, state: AVNFTState | None = None, scheduler=None,
-                   require_nonzero_grad=False, scaler=None):
+                   require_nonzero_grad=False, scaler=None, fsdp_no_sync: bool = False):
     """Actual owner of optimizer.step; never equate forward count with updates.
 
     Complete-group statistics and old/noise caches already exist on entry.
@@ -101,7 +101,7 @@ def run_av_updates(model, optimizer, objective, groups, *, algorithm: str, micro
     for index, items in enumerate(windows):
         values = accumulated_step(model, optimizer, items, objective, microbatch=microbatch,
             denominator=len(items), max_grad_norm=max_grad_norm,
-            require_nonzero_grad=require_nonzero_grad, scaler=scaler)
+            require_nonzero_grad=require_nonzero_grad, scaler=scaler, fsdp_no_sync=fsdp_no_sync)
         metrics["train/optimizer_steps_per_rollout"] += 1
         completed.append(values)
         for key, value in values.items():

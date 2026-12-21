@@ -78,6 +78,16 @@ def _type(value):
     return f"{type(value).__module__}.{type(value).__qualname__}"
 
 
+def _check_shard_dtype(flat, *, lora, native_h3):
+    if native_h3 and not lora and not flat.requires_grad:
+        if flat.dtype not in (torch.bfloat16, torch.float32):
+            raise ValueError("H3 frozen parameters must be BF16 or FP32")
+        return
+    expected = torch.bfloat16 if lora and not flat.requires_grad else torch.float32
+    if flat.dtype != expected:
+        raise ValueError(f"FSDP master parameters must be {expected}")
+
+
 def _layout(model, optimizer, group):
     """Only inspect FSDP layout metadata; never reconstruct its flat tensors.
 
@@ -86,6 +96,7 @@ def _layout(model, optimizer, group):
     so this deliberately version-locked format also checks its layout metadata.
     """
     lora = getattr(model, "_visual_rl_lora_shards", False)
+    native_h3 = getattr(model, "_h3_native_frozen", False)
     units = []
     for name, module in model.named_modules():
         if not isinstance(module, FSDP):
@@ -96,9 +107,7 @@ def _layout(model, optimizer, group):
             raise ValueError("requires FULL_SHARD, use_orig_params=False, one process group, no device mesh")
         flat = module._handle.flat_param if module._handle is not None else None
         if flat is not None:
-            expected = torch.bfloat16 if lora and not flat.requires_grad else torch.float32
-            if flat.dtype != expected:
-                raise ValueError(f"FSDP master parameters must be {expected}")
+            _check_shard_dtype(flat, lora=lora, native_h3=native_h3)
         mp = module.mixed_precision
         units.append({
             "name": name,

@@ -404,3 +404,21 @@ def run_workers(tmp_path, mode):
                     reason="requires two authorized CUDA GPUs and NCCL")
 def test_two_gpu_cuda_bf16_checkpoint_resume(tmp_path):
     run_workers(tmp_path, "cuda")
+
+
+@pytest.mark.parametrize("lora,native_h3,trainable,allowed", [
+    (False, False, False, {torch.float32}),
+    (False, True, False, {torch.float32, torch.bfloat16}),
+    (False, True, True, {torch.float32}),
+    (True, False, False, {torch.bfloat16}),
+    (True, False, True, {torch.float32}),
+    (True, True, False, {torch.bfloat16}),
+])
+def test_policy_shard_precision(lora, native_h3, trainable, allowed):
+    for dtype in (torch.float16, torch.bfloat16, torch.float32):
+        flat = torch.empty(1, dtype=dtype, requires_grad=trainable)
+        if dtype in allowed:
+            checkpoint._check_shard_dtype(flat, lora=lora, native_h3=native_h3)
+        else:
+            with pytest.raises(ValueError, match="parameters must be"):
+                checkpoint._check_shard_dtype(flat, lora=lora, native_h3=native_h3)

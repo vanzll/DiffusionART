@@ -41,11 +41,17 @@ def _native_policy(mode):
         num_refiner_layers=1, ffn_dim=32, in_channels=2, audio_in_channels=3,
         patch_size=(1, 2, 2), text_dim=8, freq_dim=8, time_embed_hidden_dim=16,
         time_embed_dim=12, rope_freq_dim=2)
+    keep_fp32 = tuple(MiniMaxH3Transformer3DModel._keep_in_fp32_modules)
+    native.to(torch.bfloat16)
+    for name, module in native.named_modules():
+        if any(name == key or name.startswith(key + ".") for key in keep_fp32):
+            module.float()
     adapter = MiniMaxH3Adapter(native)
     finetune = (FineTuneConfig("full") if mode == "full" else
                 FineTuneConfig("lora", rank=2, alpha=2, target_modules=TARGETS))
     native = prepare_policy(native, finetune)
-    c = SimpleNamespace(model=SimpleNamespace(options={"finetune": {"mode": mode}, "gradient_checkpointing": True}))
+    c = SimpleNamespace(model=SimpleNamespace(options={
+        "finetune": {"mode": mode}, "gradient_checkpointing": True, "native_lora_base": mode == "lora"}))
     model = wrap_policy(native, c, torch.device("cpu"))
     adapter.set_trainable_module(model)
     from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
@@ -53,6 +59,16 @@ def _native_policy(mode):
     # These native modules are queried for dtype before forward. Their FSDP
     # Parameters must stay visible instead of being flattened into their parent.
     assert any("proj_in" in name and isinstance(module, FSDP) for name, module in model.named_modules())
+    if mode == "lora":
+        assert any("audio_proj_out" in name and isinstance(module, FSDP) for name, module in model.named_modules())
+    flat_dtypes = {(u._handle.flat_param.dtype, u._handle.flat_param.requires_grad)
+                   for u in FSDP.fsdp_modules(model) if u._handle is not None}
+    assert all(dt == torch.float32 for dt, trainable in flat_dtypes if trainable)
+    if mode == "lora":
+        assert (torch.bfloat16, False) in flat_dtypes
+        assert (torch.float32, False) in flat_dtypes
+    else:
+        assert flat_dtypes == {(torch.float32, True)}
     return adapter, model
 
 

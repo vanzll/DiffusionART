@@ -260,6 +260,77 @@ def test_actual_loader_rejects_native_source_drift_before_weight_loading(assets,
         load_minimax_h3(str(root))
 
 
+def test_full_cuda_policy_reads_weights_only_on_rank_zero(assets, monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+    import torch.distributed as dist
+    from torch.distributed import fsdp
+
+    pytest.importorskip("diffusers.models.transformers.transformer_minimax_h3")
+    import diffusers
+    transformers = pytest.importorskip("transformers")
+    from visual_rl.backends import minimax_h3
+    from visual_rl.backends.minimax_h3_runtime import wrap_policy
+    from visual_rl.models import check_minimax_h3_environment as environment
+    from visual_rl.models.finetune import parameter_inventory
+
+    # Exercise placement with the CI wheel. Production source pinning has
+    # its own rejection test above and remains active outside this fixture.
+    monkeypatch.setattr(environment, "check_native_sources", lambda root: ({"fixture": "tiny"}, []))
+    root, metadata = assets
+    write_manifest(root / MANIFEST_NAME, build_manifest(root, metadata))
+    model_type = diffusers.MiniMaxH3Transformer3DModel
+    primary = model_type(
+        num_attention_heads=2, attention_head_dim=12, hidden_size=24, num_layers=1,
+        num_refiner_layers=1, ffn_dim=32, in_channels=2, audio_in_channels=3,
+        text_dim=8, freq_dim=8, time_embed_hidden_dim=16, time_embed_dim=12, rope_freq_dim=2,
+    )
+    weight_reads = []
+
+    def load_weights(path, **kwargs):
+        weight_reads.append(path)
+        return primary
+
+    monkeypatch.setattr(model_type, "from_pretrained", load_weights)
+    monkeypatch.setattr(model_type, "load_config", lambda *args, **kwargs: primary.config)
+    for cls in (diffusers.AutoencoderKLMiniMaxH3, diffusers.AutoencoderKLMiniMaxH3Audio,
+                transformers.Qwen3VLForConditionalGeneration, transformers.Qwen2TokenizerFast,
+                transformers.Qwen3VLProcessor):
+        monkeypatch.setattr(cls, "from_pretrained", lambda *args, **kwargs: torch.nn.Identity())
+    monkeypatch.setattr(minimax_h3, "load_reward", lambda *args: SimpleNamespace(asset_identity={}))
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    c = SimpleNamespace(
+        model=SimpleNamespace(checkpoint=str(root), revision=MODEL_REVISION, options={
+            "finetune": {"mode": "full"}, "conditioning_device": "cpu", "gradient_checkpointing": False,
+        }),
+        runtime=SimpleNamespace(distributed="fsdp"),
+    )
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    source = minimax_h3.load_components(c, torch.device("cuda:0"))
+    monkeypatch.setattr(dist, "get_rank", lambda: 1)
+    replica = minimax_h3.load_components(c, torch.device("cuda:1"))
+    source_model, replica_model = source.adapter.trainable_module, replica.adapter.trainable_module
+    assert source.policy_init_rank0 and replica.policy_init_rank0
+    assert weight_reads == [root / "transformer"]
+    assert parameter_inventory(source_model) == parameter_inventory(replica_model)
+    assert all(p.is_meta and p.dtype == torch.float32 for p in replica_model.parameters())
+    assert replica_model.rope.inv_freq.is_meta
+
+    def mock_fsdp(module, *, param_init_fn, sync_module_states, **kwargs):
+        assert sync_module_states
+        param_init_fn(module)
+        assert all(p.is_meta for p in module.parameters())  # The root must not allocate children.
+        for child in module.modules():
+            param_init_fn(child)
+        return module
+
+    monkeypatch.setattr(fsdp, "FullyShardedDataParallel", mock_fsdp)
+    model = wrap_policy(replica_model, c, torch.device("cpu"), policy_init_rank0=True)
+    assert all(p.device.type == "cpu" for p in model.parameters())
+    assert model.rope.inv_freq.device.type == "cpu"
+
+
 def test_frozen_component_staging_rejects_policy_and_offloads_after_failure():
     import torch
 
