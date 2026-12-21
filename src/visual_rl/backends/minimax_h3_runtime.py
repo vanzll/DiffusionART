@@ -360,6 +360,8 @@ def score_endpoints(parts, endpoints, rows, repeats, session, *, save_directory=
                         media.video[j].detach().cpu().permute(1, 0, 2, 3).mul(255).round().to(torch.uint8)
                     )
                     audios_ct.append(media.audio[j].detach().cpu())
+                # Release the decoded GPU batch before the next decode or scorer staging.
+                del media
         event("decode_complete", samples=len(endpoints), decode_microbatch=decode_mb)
         scores_obj = parts.reward.score_batch(
             videos_u8, audios_ct, fps, sample_rate, video_text, audio_text,
